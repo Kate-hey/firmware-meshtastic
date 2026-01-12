@@ -16,6 +16,10 @@
 #include "lvgl.h"
 #endif
 #include "util/ISpiLock.h"
+#include "graphics/driver/DisplayDriver.h"
+#include "input/I2CKeyboardInputDriver.h"
+#include "PowerFSM.h"
+#include "lvgl.h"
 
 #ifdef ARCH_PORTDUINO
 #include "PortduinoGlue.h"
@@ -412,6 +416,17 @@ void tftSetup(void)
     deviceScreen = &DeviceScreen::create(reentrantSpiLock);
     PacketAPI::create(PacketServer::init());
     deviceScreen->init(new PacketClient);
+
+    // Register callback to wake screen on keyboard input
+    I2CKeyboardInputDriver::setInputEventCallback([]() {
+        powerFSM.trigger(EVENT_INPUT);
+    });
+
+    // Register callback for TFT screen wake on message/event
+    setTFTScreenWakeCallback([]() {
+        DisplayDriver::requestWake();
+        lv_display_trigger_activity(NULL);
+    });
 #else
     if (portduino_config.displayPanel != no_screen) {
         DisplayDriverConfig displayConfig;

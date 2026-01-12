@@ -37,6 +37,12 @@ void earlyInitVariant()
     delay(150);
     io.pinMode(EXPANDS_KB_EN, OUTPUT);
     io.digitalWrite(EXPANDS_KB_EN, HIGH);
+    // Reset the TCA8418 keyboard controller
+    io.pinMode(EXPANDS_KB_RST, OUTPUT);
+    io.digitalWrite(EXPANDS_KB_RST, LOW);
+    delay(10);
+    io.digitalWrite(EXPANDS_KB_RST, HIGH);
+    delay(50);
     io.pinMode(EXPANDS_SD_EN, OUTPUT);
     io.digitalWrite(EXPANDS_SD_EN, HIGH);
     io.pinMode(EXPANDS_GPIO_EN, OUTPUT);

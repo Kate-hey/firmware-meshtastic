@@ -25,6 +25,23 @@
 #include "graphics/niche/InkHUD/InkHUD.h"
 #endif
 
+// Callback for TFT screen wake (used when screen is null but deviceScreen exists)
+static void (*tftScreenWakeCallback)() = nullptr;
+
+void setTFTScreenWakeCallback(void (*callback)())
+{
+    tftScreenWakeCallback = callback;
+}
+
+static void triggerScreenWake()
+{
+    if (screen) {
+        screen->setOn(true);
+    } else if (tftScreenWakeCallback) {
+        tftScreenWakeCallback();
+    }
+}
+
 #if HAS_WIFI && !defined(ARCH_PORTDUINO) || defined(MESHTASTIC_EXCLUDE_WIFI)
 #include "mesh/wifi/WiFiAPClient.h"
 #endif
@@ -299,9 +316,7 @@ static void serialEnter()
     // (Same rationale as nbEnter() which already guards this with #ifdef ARCH_ESP32)
     setBluetoothEnable(false);
 #endif
-    if (screen) {
-        screen->setOn(true);
-    }
+    triggerScreenWake();
 }
 
 static void serialExit()
@@ -319,8 +334,7 @@ static void powerEnter()
         LOG_INFO("Loss of power in Powered");
         powerFSM.trigger(EVENT_POWER_DISCONNECTED);
     } else {
-        if (screen)
-            screen->setOn(true);
+        triggerScreenWake();
         setBluetoothEnableUnlessRestarting();
         // within enter() the function getState() returns the state we came from
     }
@@ -345,8 +359,7 @@ static void powerExit()
 static void onEnter()
 {
     LOG_POWERFSM("State: onEnter");
-    if (screen)
-        screen->setOn(true);
+    triggerScreenWake();
     setBluetoothEnableUnlessRestarting();
 }
 
