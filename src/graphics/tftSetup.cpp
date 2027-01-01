@@ -16,8 +16,6 @@
 #include "lvgl.h"
 #endif
 #include "util/ISpiLock.h"
-#include "graphics/driver/DisplayDriver.h"
-#include "input/I2CKeyboardInputDriver.h"
 #include "PowerFSM.h"
 #include "lvgl.h"
 
@@ -417,14 +415,9 @@ void tftSetup(void)
     PacketAPI::create(PacketServer::init());
     deviceScreen->init(new PacketClient);
 
-    // Register callback to wake screen on keyboard input
-    I2CKeyboardInputDriver::setInputEventCallback([]() {
-        powerFSM.trigger(EVENT_INPUT);
-    });
-
     // Register callback for TFT screen wake on message/event
     setTFTScreenWakeCallback([]() {
-        DisplayDriver::requestWake();
+        deviceScreen->forceWakeup();
         lv_display_trigger_activity(NULL);
     });
 #else
