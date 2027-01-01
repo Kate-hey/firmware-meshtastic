@@ -2596,12 +2596,12 @@ bool shouldWakeOnReceivedMessage()
     - If role is not CLIENT / CLIENT_MUTE / CLIENT_HIDDEN / CLIENT_BASE
     - If the battery level is very low
     */
-#if !defined(T_LORA_PAGER)
-    // T-Lora Pager should always wake screen on message - it's a pager!
+#if !defined(T_LORA_PAGER) || !HAS_TFT
     if (moduleConfig.external_notification.enabled) {
         return false;
     }
 #endif
+    // T-Lora Pager TFT ignores external-notification muting so it always wakes.
     if (!IS_ONE_OF(config.device.role, meshtastic_Config_DeviceConfig_Role_CLIENT,
                    meshtastic_Config_DeviceConfig_Role_CLIENT_MUTE, meshtastic_Config_DeviceConfig_Role_CLIENT_HIDDEN,
                    meshtastic_Config_DeviceConfig_Role_CLIENT_BASE)) {

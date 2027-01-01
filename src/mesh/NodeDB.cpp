@@ -812,9 +812,10 @@ NodeDB::NodeDB()
     }
 
 #if defined(T_LORA_PAGER) && HAS_TFT
-    // This board requires the MUI color display; recover config left by non-MUI firmware.
-    if (config.display.displaymode != meshtastic_Config_DisplayConfig_DisplayMode_COLOR) {
+    // Recover config left by non-MUI firmware; COLOR mode disables Bluetooth.
+    if (config.display.displaymode == meshtastic_Config_DisplayConfig_DisplayMode_DEFAULT) {
         config.display.displaymode = meshtastic_Config_DisplayConfig_DisplayMode_COLOR;
+        config.bluetooth.enabled = false;
     }
 #endif
 
