@@ -1,103 +1,38 @@
-# CLAUDE.md
+# Claude Code instructions
 
-This file provides guidance to Claude Code (claude.ai/code) when working with code in this repository.
+> **TL;DR**
+>
+> |                |                                                                                                                           |
+> | -------------- | ------------------------------------------------------------------------------------------------------------------------- |
+> | Local tests    | `./bin/run-tests.sh` (exit 0 GREEN · 1 RED · 2 AMBER · 3 FILTERED · 4 BUSY · 5 ABORTED · 6 UNSUPPORTED); `--status` first |
+> | Hardware tests | [meshtastic/meshtastic-mcp](https://github.com/meshtastic/meshtastic-mcp) (`MESHTASTIC_FIRMWARE_ROOT` → this checkout)    |
+> | Format         | `trunk fmt`                                                                                                               |
+> | Mirror docs    | `.github/copilot-instructions.md` (canonical) · `AGENTS.md`                                                               |
+>
+> **Need this? It's here.**
+>
+> |                                                           |                                                                                        |
+> | --------------------------------------------------------- | -------------------------------------------------------------------------------------- |
+> | General helpers (clamp, UTF-8, string fmt…)               | `src/meshUtils.h`                                                                      |
+> | Logging macros (LOG_DEBUG / INFO / WARN…)                 | `src/DebugConfiguration.h`                                                             |
+> | Elapsed time / deadlines (never bare `millis()` compares) | `src/mesh/Throttle.h`                                                                  |
+> | New module skeleton                                       | inherit `ProtobufModule<T>` in `src/mesh/ProtobufModule.h`                             |
+> | Observer / event wiring                                   | `src/Observer.h`                                                                       |
+> | Test naming (the `src/` rule does **not** apply)          | [copilot-instructions.md#test-naming](.github/copilot-instructions.md#test-naming)     |
+> | Test comments (the 1-2 line limit does **not** apply)     | [copilot-instructions.md#test-comments](.github/copilot-instructions.md#test-comments) |
 
-## Project Overview
+**Read `.github/copilot-instructions.md` first.** That file is the canonical agent-facing document for this repo. It covers project layout, coding conventions, the build system, CI/CD, the native C++ test suite, and the MCP Server & Hardware Test Harness. Read it top-to-bottom before starting any non-trivial change.
 
-Meshtastic firmware for LoRa mesh networking - long-range, low-power communication without internet/cellular infrastructure. Supports ESP32, nRF52, RP2040/RP2350, STM32WL, and Linux platforms.
+This file (`CLAUDE.md`) is a short pointer for Claude Code sessions. Slash commands live in `.claude/commands/`.
 
-## Build Commands
+## Authorship and attribution
 
-```bash
-# Build specific hardware target
-pio run -e tbeam
+Use the user's configured Git identity for commits you create on their behalf. Never name Claude, Codex, Copilot, or any other AI agent as an author or co-author. Factual disclosure of AI assistance is fine. Omit agent bylines and promotional credits, including branded footers and badges, from commit messages, pull requests, and other content you write on the user's behalf. Omit all Git commit trailers, including `Co-authored-by` and `Signed-off-by`, even if a tool adds them by default.
 
-# Build and upload to device
-pio run -e tbeam -t upload
+## House rule: documentation does not live in this repo
 
-# Build native/Linux version
-pio run -e native
+This repository holds firmware code. There is no `docs/` directory - the design documents that used to sit there were published to [meshtastic/meshtastic](https://github.com/meshtastic/meshtastic) in #11488 and the directory was deleted - and it must not come back. Do not create a `.md` file to describe a feature, a configuration surface, an API, a wire format, or a design; write it in the docs repo and link that PR instead. Never leave a write-up behind in the tree: no investigation notes, no mitigation plans, no migration checklists, no "how we got here" narrative, no summaries of what a change did. That is what the PR description and the commit message are for, and they are the only place it belongs. When you do write documentation upstream, write a technical manual, not a novel - what the feature does, the settings it exposes in the user's terms, and the exact API or protocol a client speaks. No story of the debugging journey, no rationale essays, no changelog prose. Concise and factual, as short as the facts allow.
 
-# Run unit tests
-pio test -e native
+## House rule: a person's comment gets a person's reply
 
-# Format code before commits
-trunk fmt
-
-# Check code quality
-trunk check
-
-# Regenerate protobuf code
-bin/regen-protos.sh
-```
-
-## Architecture
-
-### Source Structure
-- `src/mesh/` - Core mesh networking (Router, NodeDB, Channels, radio interfaces)
-- `src/modules/` - Feature modules (Position, Telemetry, TextMessage, etc.)
-- `src/graphics/` - Display drivers and UI
-- `src/platform/` - Platform-specific code (ESP32, nRF52, etc.)
-- `src/gps/` - GPS handling
-- `src/mqtt/` - MQTT bridge for internet connectivity
-- `variants/` - Hardware variant definitions with pin configs
-
-### Module System
-
-Modules inherit from `MeshModule` or `ProtobufModule<T>`:
-- `handleReceivedProtobuf()` - Process incoming packets
-- `allocReply()` - Generate response packets
-- `runOnce()` - Periodic task execution (returns next run interval in ms)
-
-Register new modules in `src/modules/Modules.cpp`.
-
-### Hardware Variants
-
-Each variant has:
-- `variant.h` - Pin definitions (`LORA_CS`, `SX126X_DIO1`, etc.) and hardware capabilities (`HAS_GPS`, `HAS_SCREEN`)
-- `platformio.ini` - Build configuration extending base configs like `esp32_base`
-
-### Configuration Access
-
-- `config.*` - Device configuration (LoRa, position, power)
-- `moduleConfig.*` - Module-specific configuration
-- `channels.*` - Channel configuration
-
-### Default Values and Scaling
-
-Use `Default` class helpers from `src/mesh/Default.h`:
-- `Default::getConfiguredOrDefaultMs(configured, default)`
-- `Default::getConfiguredOrMinimumValue(configured, min)`
-- `Default::getConfiguredOrDefaultMsScaled(configured, default, numOnlineNodes)` - Scales based on network congestion
-
-### Conditional Compilation
-
-```cpp
-#if !MESHTASTIC_EXCLUDE_GPS        // Feature exclusion
-#ifdef ARCH_ESP32                   // Architecture-specific
-#if defined(USE_SX1262)            // Radio-specific
-#ifdef HAS_SCREEN                   // Hardware capability
-```
-
-## Coding Conventions
-
-- Classes: `PascalCase`
-- Functions/Methods: `camelCase`
-- Constants: `UPPER_SNAKE_CASE`
-- Logging: `LOG_DEBUG`, `LOG_INFO`, `LOG_WARN`, `LOG_ERROR`
-- Thread safety: Use `concurrency::Lock` for mutexes, `SPILock` for SPI access
-
-## Protobuf
-
-- Definitions in `protobufs/meshtastic/*.proto`
-- Generated code in `src/mesh/generated/`
-- Message types prefixed with `meshtastic_`
-- Regenerate with `bin/regen-protos.sh`
-
-## Traffic Management
-
-The mesh has limited bandwidth. When modifying broadcast intervals:
-- Respect minimum intervals on default/public channels
-- Use `Default::getConfiguredOrMinimumValue()` to enforce minimums
-- Consider `numOnlineNodes` scaling for congestion control
-- Use `IF_ROUTER(routerVal, normalVal)` for role-based defaults
+Before replying to a comment on an issue or PR, judge whether a person wrote it. Reply to bots and to comments that read as generated. For a comment a person wrote, don't post a reply: give your user what the answer needs and suggest they write it by hand. If they ask you to post it anyway, do. Details: [**Replying on GitHub** in `.github/copilot-instructions.md`](.github/copilot-instructions.md#replying-on-github).

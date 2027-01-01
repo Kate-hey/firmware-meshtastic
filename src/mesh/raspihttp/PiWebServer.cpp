@@ -1,22 +1,34 @@
 /*
-Adds a WebServer and WebService callbacks to meshtastic as Linux Version. The WebServer & Webservices
-runs in a real linux thread beside the portdunio threading emulation. It replaces the complete ESP32
-Webserver libs including generation of SSL certifcicates,  because the use ESP specific details in
-the lib that can't be emulated.
+Adds a WebServer and WebService callbacks to meshtastic via the Portduino/native target (Linux and
+macOS). The WebServer & Webservices run in a real host thread beside the Portduino threading
+emulation. It replaces the complete ESP32 Webserver libs including generation of SSL certificates,
+because those libs use ESP-specific details that can't be emulated.
 
 The WebServices adapt to the two major phoneapi functions "handleAPIv1FromRadio,handleAPIv1ToRadio"
-The WebServer just adds basaic support to deliver WebContent, so it can be used to
-deliver the WebGui definded by the WebClient Project.
+The WebServer just adds basic support to deliver WebContent, so it can be used to
+deliver the WebGui defined by the WebClient Project.
 
 Steps to get it running:
-1.) Add these Linux Libs to the compile and target machine:
+
+Linux (apt):
+1.) Add these libs to the compile and target machine:
 
     sudo apt update && \
-        apt -y install openssl libssl-dev libopenssl libsdl2-dev \
+        apt -y install openssl libssl-dev libsdl2-dev \
                      libulfius-dev liborcania-dev
 
+macOS (Homebrew):
+1.) Install prerequisites via Homebrew:
+
+    brew install ulfius openssl@3
+
+    The PlatformIO env (native-macos) picks up compiler/linker flags via
+    `pkg-config`. In particular, OpenSSL needs `pkg-config --cflags --libs openssl@3`
+    so both the Homebrew include path and linker flags are provided; ulfius and its
+    dependencies (liborcania, libyder) are also resolved via `pkg-config`.
+
 2.) Configure the root directory of the web Content in the config.yaml file.
-    The followinng tags should be included and set at your needs
+    The following tags should be included and set at your needs
 
     Example entry in the config.yaml
     Webserver:
@@ -34,16 +46,25 @@ Author: Marc Philipp Hammermann
 mail:   marchammermann@googlemail.com
 
 */
-#ifdef PORTDUINO_LINUX_HARDWARE
+// Mirrors the guard in PiWebServer.h - see comment there. macOS Homebrew
+// provides ulfius + deps; Linux pulls them via apt. Either way, this
+// translation unit only compiles when the headers are present.
+#ifdef ARCH_PORTDUINO
 #if __has_include(<ulfius.h>)
-#include "PiWebServer.h"
+// First, in its own block so the include sorter keeps it there: configuration.h supplies the
+// variant defines mesh-pb-constants.h needs (portduino resolves MAX_NUM_NODES at runtime).
+#include "configuration.h"
+
 #include "NodeDB.h"
 #include "PhoneAPI.h"
+#include "PiWebServer.h"
+#include "PiWebSocketAPI.h"
 #include "PowerFSM.h"
 #include "RadioLibInterface.h"
 #include "airtime.h"
 #include "graphics/Screen.h"
 #include "main.h"
+#include "mesh/WebOrigin.h"
 #include "mesh/wifi/WiFiAPClient.h"
 #include "sleep.h"
 #include <openssl/bn.h>
@@ -60,7 +81,10 @@ mail:   marchammermann@googlemail.com
 #include <string>
 
 #include "PortduinoFS.h"
+#include "platform/portduino/MainLoopCalls.h"
 #include "platform/portduino/PortduinoGlue.h"
+#include <memory>
+#include <vector>
 
 #define DEFAULT_REALM "default_realm"
 #define PREFIX ""
@@ -168,7 +192,7 @@ int callback_static_file(const struct _u_request *request, struct _u_response *r
 
         file_path = msprintf("%s/%s", configWeb.files_path, file_requested);
         real_path = realpath(file_path, NULL);
-        if (0 == o_strncmp(configWeb.files_path, real_path, o_strlen(configWeb.files_path))) {
+        if (webPathInsideRoot(configWeb.files_path, real_path)) {
             if (access(file_path, F_OK) != -1) {
                 f = fopen(file_path, "rb");
                 if (f) {
@@ -179,7 +203,7 @@ int callback_static_file(const struct _u_request *request, struct _u_response *r
                     content_type = u_map_get_case(&configWeb.mime_types, get_filename_ext(file_requested));
                     if (content_type == NULL) {
                         content_type = u_map_get(&configWeb.mime_types, "*");
-                        LOG_DEBUG("Static File Server - Unknown mime type for extension %s ", get_filename_ext(file_requested));
+                        LOG_DEBUG("Static File Server - Unknown mime type for ext %s ", get_filename_ext(file_requested));
                     }
                     u_map_put(response->map_header, "Content-Type", content_type);
                     u_map_copy_into(response->map_header, &configWeb.map_header);
@@ -187,6 +211,10 @@ int callback_static_file(const struct _u_request *request, struct _u_response *r
                     if (ulfius_set_stream_response(response, 200, callback_static_file_stream, callback_static_file_stream_free,
                                                    length, STATIC_FILE_CHUNK, f) != U_OK) {
                         LOG_DEBUG("callback_static_file - Error ulfius_set_stream_response");
+                        // The stream-free callback only runs when the stream was accepted, so the
+                        // file must be closed here or the FILE and its fd leak on every failure.
+                        fclose(f);
+                        ulfius_set_string_body_response(response, 500, "Internal server error");
                     }
                 }
             } else {
@@ -211,12 +239,40 @@ int callback_static_file(const struct _u_request *request, struct _u_response *r
         free(real_path); // realpath uses malloc
         return U_CALLBACK_CONTINUE;
     } else {
-        LOG_DEBUG("Static File Server - Error, user_data is NULL or inconsistent");
+        LOG_DEBUG("Static File Server - user_data NULL or inconsistent");
         return U_CALLBACK_ERROR;
     }
 }
 
-static void handleWebResponse() {}
+// Ulfius calls the handlers on its own threads; the PhoneAPI behind them runs on the main loop only.
+static MainLoopCalls *webCalls;
+static constexpr uint32_t WEB_CALL_TIMEOUT_MS = 5000;
+
+// Refuses a page from an origin this node does not allow, before any endpoint (the WebSocket upgrade included) runs.
+// user_data is the instance's scheme, so a page on http://<node> cannot drive the HTTPS API.
+static int callbackOriginGate(const struct _u_request *req, struct _u_response *res, void *user_data)
+{
+    const char *origin = u_map_get_case(req->map_header, "Origin");
+    const char *host = u_map_get_case(req->map_header, "Host");
+    // Host first: a DNS-rebinding page names a host the attacker controls, and would pass as its own origin.
+    // IGNORE, not CONTINUE, leaves callback_position at 0, which callback_static_file needs to serve a file.
+    if (webHostAllowed(host) && webOriginAllowed(origin, host, strcmp(static_cast<const char *>(user_data), "https") == 0))
+        return U_CALLBACK_IGNORE;
+    LOG_WARN("Web: refused host %.64s origin %.64s", host ? host : "", origin ? origin : "");
+    ulfius_set_string_body_response(res, 403, "origin not allowed");
+    return U_CALLBACK_COMPLETE;
+}
+
+// Lets an allowed page from another origin read the response; callbackOriginGate has refused any other.
+static void setCorsHeaders(const struct _u_request *req, struct _u_response *res, const char *methods)
+{
+    const char *origin = u_map_get_case(req->map_header, "Origin");
+    if (origin && *origin) {
+        ulfius_add_header_to_response(res, "Access-Control-Allow-Origin", origin);
+        ulfius_add_header_to_response(res, "Vary", "Origin");
+    }
+    ulfius_add_header_to_response(res, "Access-Control-Allow-Methods", methods);
+}
 
 /*
  * Adapt the radioapi to the Webservice handleAPIv1ToRadio
@@ -228,8 +284,7 @@ int handleAPIv1ToRadio(const struct _u_request *req, struct _u_response *res, vo
 
     ulfius_add_header_to_response(res, "Content-Type", "application/x-protobuf");
     ulfius_add_header_to_response(res, "Access-Control-Allow-Headers", "Content-Type");
-    ulfius_add_header_to_response(res, "Access-Control-Allow-Origin", "*");
-    ulfius_add_header_to_response(res, "Access-Control-Allow-Methods", "PUT, OPTIONS");
+    setCorsHeaders(req, res, "PUT, OPTIONS");
     ulfius_add_header_to_response(res, "X-Protobuf-Schema",
                                   "https://raw.githubusercontent.com/meshtastic/protobufs/master/meshtastic/mesh.proto");
 
@@ -238,17 +293,28 @@ int handleAPIv1ToRadio(const struct _u_request *req, struct _u_response *res, vo
         return U_CALLBACK_COMPLETE;
     }
 
-    byte buffer[MAX_TO_FROM_RADIO_SIZE];
-    size_t s = req->binary_body_length;
-
-    memcpy(buffer, req->binary_body, MAX_TO_FROM_RADIO_SIZE);
-
-    // FIXME* Problem with portdunio loosing mountpoint maybe because of running in a real sep. thread
-
-    portduinoVFS->mountpoint(configWeb.rootPath);
+    // ulfius allocates binary_body at exactly binary_body_length bytes (NULL for a body-less
+    // PUT), and the framework accepts bodies larger than our buffer, so clamp both directions.
+    size_t s = req->binary_body ? req->binary_body_length : 0;
+    if (s > MAX_TO_FROM_RADIO_SIZE)
+        s = MAX_TO_FROM_RADIO_SIZE;
+    // A copy the main loop owns: the request is gone if the call times out.
+    const uint8_t *in = static_cast<const uint8_t *>(req->binary_body);
+    auto body = std::make_shared<std::vector<uint8_t>>(in, in + s);
+    auto *api = static_cast<HttpAPI *>(user_data);
 
     LOG_DEBUG("Received %d bytes from PUT request", s);
-    static_cast<HttpAPI *>(user_data)->handleToRadio(buffer, s);
+    const bool ran = webCalls->run(
+        [api, body] {
+            // FIXME* Problem with portdunio loosing mountpoint maybe because of running in a real sep. thread
+            portduinoVFS->mountpoint(configWeb.rootPath);
+            api->handleToRadio(body->data(), body->size());
+        },
+        WEB_CALL_TIMEOUT_MS);
+    if (!ran) {
+        ulfius_set_string_body_response(res, 503, "busy");
+        return U_CALLBACK_COMPLETE;
+    }
     LOG_DEBUG("end web->radio  ");
     return U_CALLBACK_COMPLETE;
 }
@@ -265,8 +331,7 @@ int handleAPIv1FromRadio(const struct _u_request *req, struct _u_response *res, 
 
     // Status code is 200 OK by default.
     ulfius_add_header_to_response(res, "Content-Type", "application/x-protobuf");
-    ulfius_add_header_to_response(res, "Access-Control-Allow-Origin", "*");
-    ulfius_add_header_to_response(res, "Access-Control-Allow-Methods", "GET");
+    setCorsHeaders(req, res, "GET");
     ulfius_add_header_to_response(res, "X-Protobuf-Schema",
                                   "https://raw.githubusercontent.com/meshtastic/protobufs/master/meshtastic/mesh.proto");
 
@@ -275,27 +340,38 @@ int handleAPIv1FromRadio(const struct _u_request *req, struct _u_response *res, 
         return U_CALLBACK_COMPLETE;
     }
 
-    uint8_t txBuf[MAX_STREAM_BUF_SIZE];
-    uint32_t len = 1;
-
-    if (valueAll == "true") {
-        while (len) {
-            len = static_cast<HttpAPI *>(user_data)->getFromRadio(txBuf);
-            ulfius_set_response_properties(res, U_OPT_STATUS, 200, U_OPT_BINARY_BODY, txBuf, len);
-            const char *tmpa = (const char *)txBuf;
-            ulfius_set_string_body_response(res, 200, tmpa);
-            // LOG_DEBUG("\n----webAPI response all:----");
-            // LOG_DEBUG(tmpa);
-            // LOG_DEBUG("");
-        }
-        // Otherwise, just return one protobuf
+    // Filled on the main loop; owned here too, so a timed-out call cannot write to a dead frame.
+    struct FromRadio {
+        std::vector<uint8_t> buf = std::vector<uint8_t>(MAX_STREAM_BUF_SIZE + 1); // + 1: the "all" reply reads it as a string
+        uint32_t len = 0;
+    };
+    auto out = std::make_shared<FromRadio>();
+    auto *api = static_cast<HttpAPI *>(user_data);
+    const bool all = valueAll == "true";
+    const bool ran = webCalls->run(
+        [api, out, all] {
+            if (all) {
+                // Each reply overwrote the last, so only the final, empty one was ever sent.
+                uint32_t len = 1;
+                while (len)
+                    len = api->getFromRadio(out->buf.data());
+                out->len = len;
+            } else {
+                out->len = api->getFromRadio(out->buf.data());
+            }
+        },
+        WEB_CALL_TIMEOUT_MS);
+    if (!ran) {
+        ulfius_set_string_body_response(res, 503, "busy");
+        return U_CALLBACK_COMPLETE;
+    }
+    const char *tmpa = (const char *)out->buf.data();
+    if (all) {
+        ulfius_set_response_properties(res, U_OPT_STATUS, 200, U_OPT_BINARY_BODY, out->buf.data(), out->len);
+        ulfius_set_string_body_response(res, 200, tmpa);
     } else {
-        len = static_cast<HttpAPI *>(user_data)->getFromRadio(txBuf);
-        const char *tmpa = (const char *)txBuf;
-        ulfius_set_binary_body_response(res, 200, tmpa, len);
-        // LOG_DEBUG("\n----webAPI response:");
-        // LOG_DEBUG(tmpa);
-        // LOG_DEBUG("");
+        // Otherwise, just return one protobuf
+        ulfius_set_binary_body_response(res, 200, tmpa, out->len);
     }
 
     // LOG_DEBUG("end radio->web", len);
@@ -310,12 +386,11 @@ int generate_rsa_key(EVP_PKEY **pkey)
     EVP_PKEY_CTX *pkey_ctx = EVP_PKEY_CTX_new_id(EVP_PKEY_RSA, NULL);
     if (!pkey_ctx)
         return -1;
-    if (EVP_PKEY_keygen_init(pkey_ctx) <= 0)
+    if (EVP_PKEY_keygen_init(pkey_ctx) <= 0 || EVP_PKEY_CTX_set_rsa_keygen_bits(pkey_ctx, 2048) <= 0 ||
+        EVP_PKEY_keygen(pkey_ctx, pkey) <= 0) {
+        EVP_PKEY_CTX_free(pkey_ctx);
         return -1;
-    if (EVP_PKEY_CTX_set_rsa_keygen_bits(pkey_ctx, 2048) <= 0)
-        return -1;
-    if (EVP_PKEY_keygen(pkey_ctx, pkey) <= 0)
-        return -1;
+    }
     EVP_PKEY_CTX_free(pkey_ctx);
     return 0; // SUCCESS
 }
@@ -333,13 +408,21 @@ int generate_self_signed_x509(EVP_PKEY *pkey, X509 **x509)
 
     X509_set_pubkey(*x509, pkey);
 
-    // SET Subject Name
-    X509_NAME *name = X509_get_subject_name(*x509);
-    X509_NAME_add_entry_by_txt(name, "C", MBSTRING_ASC, (unsigned char *)"DE", -1, -1, 0);
-    X509_NAME_add_entry_by_txt(name, "O", MBSTRING_ASC, (unsigned char *)"Meshtastic", -1, -1, 0);
-    X509_NAME_add_entry_by_txt(name, "CN", MBSTRING_ASC, (unsigned char *)"meshtastic.local", -1, -1, 0);
-    // Selfsigned,  Issuer = Subject
-    X509_set_issuer_name(*x509, name);
+    // SET Subject Name. Build the name standalone instead of mutating the cert's own in place:
+    // OpenSSL 4.0 made X509_get_subject_name() return a const pointer, and the setters (which take
+    // a const name and copy it) are the spelling that compiles against every supported version.
+    X509_NAME *name = X509_NAME_new();
+    if (!name)
+        return -1;
+    if (X509_NAME_add_entry_by_txt(name, "C", MBSTRING_ASC, (unsigned char *)"DE", -1, -1, 0) != 1 ||
+        X509_NAME_add_entry_by_txt(name, "O", MBSTRING_ASC, (unsigned char *)"Meshtastic", -1, -1, 0) != 1 ||
+        X509_NAME_add_entry_by_txt(name, "CN", MBSTRING_ASC, (unsigned char *)"meshtastic.local", -1, -1, 0) != 1 ||
+        // Selfsigned, Issuer = Subject
+        X509_set_subject_name(*x509, name) != 1 || X509_set_issuer_name(*x509, name) != 1) {
+        X509_NAME_free(name);
+        return -1;
+    }
+    X509_NAME_free(name);
 
     // Certificate signed with our privte key
     if (X509_sign(*x509, pkey, EVP_sha256()) <= 0)
@@ -364,7 +447,7 @@ char *read_file_into_string(const char *filename)
     // reserve mem for file + 1 byte
     char *buffer = (char *)malloc(filesize + 1);
     if (buffer == NULL) {
-        LOG_ERROR("Malloc of mem failed for file : %s ", filename);
+        LOG_ERROR("Malloc failed for file : %s ", filename);
         fclose(file);
         return NULL;
     }
@@ -389,13 +472,17 @@ int PiWebServerThread::CheckSSLandLoad()
     // read certificate
     cert_pem = read_file_into_string(CERT_PATH);
     if (cert_pem == NULL) {
-        LOG_ERROR("ERROR SSL Certificate File can't be loaded or is missing");
+        LOG_ERROR("SSL Certificate File can't be loaded or missing");
         return 1;
     }
     // read private key
     key_pem = read_file_into_string(KEY_PATH);
     if (key_pem == NULL) {
-        LOG_ERROR("ERROR file private_key can't be loaded or is missing");
+        LOG_ERROR("File private_key can't be loaded or missing");
+        // The constructor retries CheckSSLandLoad() after regenerating, which would overwrite
+        // (and leak) the cert buffer loaded above.
+        free(cert_pem);
+        cert_pem = NULL;
         return 2;
     }
 
@@ -415,6 +502,9 @@ int PiWebServerThread::CreateSSLCertificate()
 
     if (generate_self_signed_x509(pkey, &x509) != 0) {
         LOG_ERROR("Error generating X509-Cert");
+        // generate_self_signed_x509 can fail after allocating *x509; X509_free(NULL) is a no-op
+        X509_free(x509);
+        EVP_PKEY_free(pkey);
         return 2;
     }
 
@@ -422,6 +512,8 @@ int PiWebServerThread::CreateSSLCertificate()
     FILE *pkey_file = fopen(KEY_PATH, "wb");
     if (!pkey_file) {
         LOG_ERROR("Error opening private key file");
+        X509_free(x509);
+        EVP_PKEY_free(pkey);
         return 3;
     }
     // write private key file
@@ -432,6 +524,8 @@ int PiWebServerThread::CreateSSLCertificate()
     FILE *x509_file = fopen(CERT_PATH, "wb");
     if (!x509_file) {
         LOG_ERROR("Error opening cert");
+        X509_free(x509);
+        EVP_PKEY_free(pkey);
         return 4;
     }
     // write certificate
@@ -462,13 +556,13 @@ PiWebServerThread::PiWebServerThread()
         webservport = portduino_config.webserverport;
         LOG_INFO("Use webserver port from yaml config %i ", webservport);
     } else {
-        LOG_INFO("Webserver port in yaml config set to 0, defaulting to port 9443");
+        LOG_INFO("Webserver port in yaml config 0, default to 9443");
         webservport = 9443;
     }
 
     // Web Content Service Instance
     if (ulfius_init_instance(&instanceWeb, webservport, NULL, DEFAULT_REALM) != U_OK) {
-        LOG_ERROR("Webserver couldn't be started, abort execution");
+        LOG_ERROR("Webserver start failed, abort");
     } else {
 
         LOG_INFO("Webserver started");
@@ -490,22 +584,21 @@ PiWebServerThread::PiWebServerThread()
         u_map_put(&configWeb.mime_types, ".ico", "image/x-icon");
         u_map_put(&configWeb.mime_types, ".svg", "image/svg+xml");
 
-        webrootpath = portduino_config.webserver_root_path;
+        // Resolved once, so a root that is a symlink still contains the realpath() of each file it serves.
+        char *resolvedRoot = realpath(portduino_config.webserver_root_path.c_str(), NULL);
+        if (resolvedRoot) {
+            webrootpath = resolvedRoot;
+            free(resolvedRoot);
+        } else {
+            webrootpath = portduino_config.webserver_root_path;
+            LOG_WARN("Web Server root %s could not be resolved", webrootpath.c_str());
+        }
 
         configWeb.files_path = (char *)webrootpath.c_str();
         configWeb.url_prefix = "";
         configWeb.rootPath = strdup(portduinoVFS->mountpoint());
 
-        u_map_put(instanceWeb.default_headers, "Access-Control-Allow-Origin", "*");
-        // Maximum body size sent by the client is 1 Kb
-        instanceWeb.max_post_body_size = 1024;
-        ulfius_add_endpoint_by_val(&instanceWeb, "GET", PREFIX, "/api/v1/fromradio/*", 1, &handleAPIv1FromRadio, &webAPI);
-        ulfius_add_endpoint_by_val(&instanceWeb, "OPTIONS", PREFIX, "/api/v1/fromradio/*", 1, &handleAPIv1FromRadio, &webAPI);
-        ulfius_add_endpoint_by_val(&instanceWeb, "PUT", PREFIX, "/api/v1/toradio/*", 1, &handleAPIv1ToRadio, &webAPI);
-        ulfius_add_endpoint_by_val(&instanceWeb, "OPTIONS", PREFIX, "/api/v1/toradio/*", 1, &handleAPIv1ToRadio, &webAPI);
-
-        // Add callback function to all endpoints for the Web Server
-        ulfius_add_endpoint_by_val(&instanceWeb, "GET", NULL, "/*", 2, &callback_static_file, &configWeb);
+        addEndpoints(&instanceWeb, "https");
 
         // thats for serving without SSL
         // retssl = ulfius_start_framework(&instanceWeb);
@@ -517,9 +610,47 @@ PiWebServerThread::PiWebServerThread()
             LOG_INFO("Web Server framework started on port: %i ", webservport);
             LOG_INFO("Web Server root %s", (char *)webrootpath.c_str());
         } else {
-            LOG_ERROR("Error starting Web Server framework, error number: %d", retssl);
+            LOG_ERROR("Web Server framework start failed, err: %d", retssl);
+        }
+
+        // Unencrypted and unauthenticated, so only when the config asks for it, and loopback unless HTTPBindAll.
+        const int plainPort = portduino_config.webserver_http_port;
+        const bool bindAll = portduino_config.webserver_http_bind_all;
+        memset(&plainBindAddress, 0, sizeof(plainBindAddress));
+        plainBindAddress.sin_family = AF_INET;
+        plainBindAddress.sin_port = htons(plainPort);
+        plainBindAddress.sin_addr.s_addr = htonl(bindAll ? INADDR_ANY : INADDR_LOOPBACK);
+        if (plainPort > 0 && ulfius_init_instance(&instanceWebPlain, plainPort, &plainBindAddress, DEFAULT_REALM) == U_OK) {
+            plainInstanceReady = true;
+            addEndpoints(&instanceWebPlain, "http");
+            if (ulfius_start_framework(&instanceWebPlain) == U_OK)
+                LOG_INFO("Web Server framework started without TLS on %s port: %i ", bindAll ? "all interfaces" : "loopback",
+                         plainPort);
+            else
+                LOG_ERROR("Web Server framework start without TLS failed on port: %i ", plainPort);
+        } else if (plainPort > 0) {
+            LOG_ERROR("Webserver start without TLS failed on port: %i ", plainPort);
         }
     }
+}
+
+void PiWebServerThread::addEndpoints(struct _u_instance *instance, const char *scheme)
+{
+    if (!webCalls)
+        webCalls = new MainLoopCalls(); // here, on the main thread, before ulfius starts calling handlers
+    ulfius_add_endpoint_by_val(instance, "*", NULL, "/*", 0, &callbackOriginGate, const_cast<char *>(scheme));
+    // Maximum body size sent by the client is 1 Kb
+    instance->max_post_body_size = 1024;
+    ulfius_add_endpoint_by_val(instance, "GET", PREFIX, "/api/v1/fromradio/*", 1, &handleAPIv1FromRadio, &webAPI);
+    ulfius_add_endpoint_by_val(instance, "OPTIONS", PREFIX, "/api/v1/fromradio/*", 1, &handleAPIv1FromRadio, &webAPI);
+    ulfius_add_endpoint_by_val(instance, "PUT", PREFIX, "/api/v1/toradio/*", 1, &handleAPIv1ToRadio, &webAPI);
+    ulfius_add_endpoint_by_val(instance, "OPTIONS", PREFIX, "/api/v1/toradio/*", 1, &handleAPIv1ToRadio, &webAPI);
+#ifdef HAS_PI_WEBSOCKET_API
+    initPiWebSocketAPI(instance);
+#endif
+
+    // Add callback function to all endpoints for the Web Server
+    ulfius_add_endpoint_by_val(instance, "GET", NULL, "/*", 2, &callback_static_file, &configWeb);
 }
 
 PiWebServerThread::~PiWebServerThread()
@@ -528,6 +659,10 @@ PiWebServerThread::~PiWebServerThread()
 
     ulfius_stop_framework(&instanceWeb);
     ulfius_clean_instance(&instanceWeb);
+    if (plainInstanceReady) {
+        ulfius_stop_framework(&instanceWebPlain);
+        ulfius_clean_instance(&instanceWebPlain);
+    }
     free(configWeb.rootPath);
     free(key_pem);
     free(cert_pem);

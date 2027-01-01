@@ -15,11 +15,11 @@
 #include "StoreForwardModule.h"
 #include "MeshService.h"
 #include "NodeDB.h"
-#include "RTC.h"
 #include "Router.h"
 #include "Throttle.h"
 #include "airtime.h"
 #include "configuration.h"
+#include "gps/RTC.h"
 #include "memGet.h"
 #include "mesh-pb-constants.h"
 #include "mesh/generated/meshtastic/storeforward.pb.h"
@@ -45,6 +45,7 @@ int32_t StoreForwardModule::runOnce()
             }
         } else if (this->heartbeat && (!Throttle::isWithinTimespanMs(lastHeartbeat, heartbeatInterval * 1000)) &&
                    airTime->isTxAllowedChannelUtil(true)) {
+            // unset-sentinel-ok: the heartbeat bool gates it and the only read is elapsed math
             lastHeartbeat = millis();
             LOG_INFO("Send heartbeat");
             meshtastic_StoreAndForward sf = meshtastic_StoreAndForward_init_zero;
@@ -80,9 +81,9 @@ void StoreForwardModule::populatePSRAM()
         (this->records ? this->records : (((memGet.getFreePsram() / 4) * 3) / sizeof(PacketHistoryStruct)));
     this->records = numberOfPackets;
 #if defined(ARCH_ESP32)
-    this->packetHistory = static_cast<PacketHistoryStruct *>(ps_calloc(numberOfPackets, sizeof(PacketHistoryStruct)));
+    this->packetHistory.reset(static_cast<PacketHistoryStruct *>(ps_calloc(numberOfPackets, sizeof(PacketHistoryStruct))));
 #elif defined(ARCH_PORTDUINO)
-    this->packetHistory = static_cast<PacketHistoryStruct *>(calloc(numberOfPackets, sizeof(PacketHistoryStruct)));
+    this->packetHistory.reset(static_cast<PacketHistoryStruct *>(calloc(numberOfPackets, sizeof(PacketHistoryStruct))));
 
 #endif
 
@@ -97,10 +98,20 @@ void StoreForwardModule::populatePSRAM()
  * @param sAgo The number of seconds ago from which to start sending messages.
  * @param to The recipient ID to send the messages to.
  */
-void StoreForwardModule::historySend(uint32_t secAgo, uint32_t to)
+uint8_t StoreForwardModule::replayChannelFor(const meshtastic_MeshPacket &request)
+{
+    if (!request.pki_encrypted)
+        return request.channel; // decoding it took that channel's key
+    // A PKI request proves no channel key: use the channel we last decoded the requester's NodeInfo on.
+    const meshtastic_NodeInfoLite *node = nodeDB->getMeshNode(getFrom(&request));
+    return nodeInfoLiteChannelProven(node) ? node->channel : NO_CHANNEL;
+}
+
+void StoreForwardModule::historySend(uint32_t secAgo, uint32_t to, uint8_t channel)
 {
     this->last_time = getTime() < secAgo ? 0 : getTime() - secAgo;
-    uint32_t queueSize = getNumAvailablePackets(to, last_time);
+    this->busyChannel = channel;
+    uint32_t queueSize = getNumAvailablePackets(to, last_time, channel);
     if (queueSize > this->historyReturnMax)
         queueSize = this->historyReturnMax;
 
@@ -121,6 +132,12 @@ void StoreForwardModule::historySend(uint32_t secAgo, uint32_t to)
     setIntervalFromNow(this->packetTimeMax); // Delay start of sending payloads
 }
 
+void StoreForwardModule::stopReplay()
+{
+    this->busy = false;
+    this->requestCount = 0;
+}
+
 /**
  * Returns the number of available packets in the message history for a specified destination node.
  *
@@ -128,17 +145,21 @@ void StoreForwardModule::historySend(uint32_t secAgo, uint32_t to)
  * @param last_time The relative time to start counting messages from.
  * @return The number of available packets in the message history.
  */
-uint32_t StoreForwardModule::getNumAvailablePackets(NodeNum dest, uint32_t last_time)
+// Not the requester's own message, and addressed to it, or a broadcast on the channel it proved (or any, for our phone).
+bool StoreForwardModule::isReplayable(const PacketHistoryStruct &entry, NodeNum dest, uint8_t channel)
+{
+    return entry.from != dest &&
+           (entry.to == dest || (entry.to == NODENUM_BROADCAST && (channel == ANY_CHANNEL || entry.channel == channel)));
+}
+
+uint32_t StoreForwardModule::getNumAvailablePackets(NodeNum dest, uint32_t last_time, uint8_t channel)
 {
     uint32_t count = 0;
-    if (lastRequest.find(dest) == lastRequest.end()) {
-        lastRequest.emplace(dest, 0);
-    }
+    lastRequest.emplace(dest, 0);
     for (uint32_t i = lastRequest[dest]; i < this->packetHistoryTotalCount; i++) {
         if (this->packetHistory[i].time && (this->packetHistory[i].time > last_time)) {
             // Client is only interested in packets not from itself and only in broadcast packets or packets towards it.
-            if (this->packetHistory[i].from != dest &&
-                (this->packetHistory[i].to == NODENUM_BROADCAST || this->packetHistory[i].to == dest)) {
+            if (isReplayable(this->packetHistory[i], dest, channel)) {
                 count++;
             }
         }
@@ -161,6 +182,7 @@ meshtastic_MeshPacket *StoreForwardModule::getForPhone()
             if (histSize) {
                 this->busy = true;
                 this->busyTo = to;
+                this->busyChannel = ANY_CHANNEL; // our own phone gets every channel, also when runOnce() sends it
             } else {
                 return nullptr;
             }
@@ -195,20 +217,30 @@ void StoreForwardModule::historyAdd(const meshtastic_MeshPacket &mp)
     }
 
     this->packetHistory[this->packetHistoryTotalCount].time = getTime();
+    // getTime() silently falls back to a boot-relative count with no RTC source at all; record
+    // whether it was actually trustworthy so replay doesn't have to guess from current quality.
+    this->packetHistory[this->packetHistoryTotalCount].has_rx_time = (getRTCQuality() >= RTCQualityFromNet);
     this->packetHistory[this->packetHistoryTotalCount].to = mp.to;
     this->packetHistory[this->packetHistoryTotalCount].channel = mp.channel;
     this->packetHistory[this->packetHistoryTotalCount].from = getFrom(&mp);
     this->packetHistory[this->packetHistoryTotalCount].id = mp.id;
     this->packetHistory[this->packetHistoryTotalCount].reply_id = p.reply_id;
     this->packetHistory[this->packetHistoryTotalCount].emoji = (bool)p.emoji;
+    // Captured at receipt time by Router::perhapsDecode's checkXeddsaReceivePolicy - preserve the
+    // verdict so getForPhone()'s local replay doesn't silently present a signed message as
+    // unsigned. Not meaningful for the non-local (StoreAndForward-protobuf-wrapped, relayed to
+    // another S&F client node) branch below, so only restored there - see preparePayload().
+    this->packetHistory[this->packetHistoryTotalCount].xeddsa_signed = mp.xeddsa_signed;
+    this->packetHistory[this->packetHistoryTotalCount].pki_encrypted = mp.pki_encrypted;
     this->packetHistory[this->packetHistoryTotalCount].payload_size = p.payload.size;
     this->packetHistory[this->packetHistoryTotalCount].rx_rssi = mp.rx_rssi;
+    this->packetHistory[this->packetHistoryTotalCount].has_rx_rssi = mp.has_rx_rssi;
     this->packetHistory[this->packetHistoryTotalCount].rx_snr = mp.rx_snr;
     this->packetHistory[this->packetHistoryTotalCount].hop_start = mp.hop_start;
     this->packetHistory[this->packetHistoryTotalCount].hop_limit = mp.hop_limit;
     this->packetHistory[this->packetHistoryTotalCount].via_mqtt = mp.via_mqtt;
     this->packetHistory[this->packetHistoryTotalCount].transport_mechanism = mp.transport_mechanism;
-    memcpy(this->packetHistory[this->packetHistoryTotalCount].payload, p.payload.bytes, meshtastic_Constants_DATA_PAYLOAD_LEN);
+    memcpy(this->packetHistory[this->packetHistoryTotalCount].payload, p.payload.bytes, p.payload.size);
 
     this->packetHistoryTotalCount++;
 }
@@ -241,24 +273,28 @@ bool StoreForwardModule::sendPayload(NodeNum dest, uint32_t last_time)
  */
 meshtastic_MeshPacket *StoreForwardModule::preparePayload(NodeNum dest, uint32_t last_time, bool local)
 {
+    // Broadcasts only from the channel the request proved; our own phone gets every channel.
+    const uint8_t channel = local ? ANY_CHANNEL : this->busyChannel;
     for (uint32_t i = lastRequest[dest]; i < this->packetHistoryTotalCount; i++) {
         if (this->packetHistory[i].time && (this->packetHistory[i].time > last_time)) {
             /*  Copy the messages that were received by the server in the last msAgo
                 to the packetHistoryTXQueue structure.
                 Client not interested in packets from itself and only in broadcast packets or packets towards it. */
-            if (this->packetHistory[i].from != dest &&
-                (this->packetHistory[i].to == NODENUM_BROADCAST || this->packetHistory[i].to == dest)) {
+            if (isReplayable(this->packetHistory[i], dest, channel)) {
 
                 meshtastic_MeshPacket *p = allocDataPacket();
+                if (!p)
+                    return nullptr;
 
                 p->to = local ? this->packetHistory[i].to : dest; // PhoneAPI can handle original `to`
                 p->from = this->packetHistory[i].from;
-                p->id = this->packetHistory[i].id;
                 p->channel = this->packetHistory[i].channel;
                 p->decoded.reply_id = this->packetHistory[i].reply_id;
                 p->rx_time = this->packetHistory[i].time;
+                p->has_rx_time = this->packetHistory[i].has_rx_time; // presence captured at store time, not replay time
                 p->decoded.emoji = (uint32_t)this->packetHistory[i].emoji;
                 p->rx_rssi = this->packetHistory[i].rx_rssi;
+                p->has_rx_rssi = this->packetHistory[i].has_rx_rssi; // presence captured at store time, not replay time
                 p->rx_snr = this->packetHistory[i].rx_snr;
                 p->hop_start = this->packetHistory[i].hop_start;
                 p->hop_limit = this->packetHistory[i].hop_limit;
@@ -271,8 +307,18 @@ meshtastic_MeshPacket *StoreForwardModule::preparePayload(NodeNum dest, uint32_t
 
                 if (local) { // PhoneAPI gets normal TEXT_MESSAGE_APP
                     p->decoded.portnum = meshtastic_PortNum_TEXT_MESSAGE_APP;
+                    p->id = this->packetHistory[i].id;
                     memcpy(p->decoded.payload.bytes, this->packetHistory[i].payload, this->packetHistory[i].payload_size);
                     p->decoded.payload.size = this->packetHistory[i].payload_size;
+                    // Restore the signature verdict this node already computed when the message
+                    // first arrived - this packet goes straight to our own attached phone
+                    // (getForPhone()), never back through Router::perhapsDecode, so nothing else
+                    // would set it. Not done in the non-local branch below: that one wraps the
+                    // payload in a meshtastic_StoreAndForward protobuf for another S&F client
+                    // node, a different wire format with no top-level signed flag to carry.
+                    p->xeddsa_signed = this->packetHistory[i].xeddsa_signed;
+                    // Without it the phone files a PKI DM as a channel DM. The key is not kept: clients read only the flag.
+                    p->pki_encrypted = this->packetHistory[i].pki_encrypted;
                 } else {
                     meshtastic_StoreAndForward sf = meshtastic_StoreAndForward_init_zero;
                     sf.which_variant = meshtastic_StoreAndForward_text_tag;
@@ -283,6 +329,7 @@ meshtastic_MeshPacket *StoreForwardModule::preparePayload(NodeNum dest, uint32_t
                     } else {
                         sf.rr = meshtastic_StoreAndForward_RequestResponse_ROUTER_TEXT_DIRECT;
                     }
+                    sf.original_id = this->packetHistory[i].id;
 
                     p->decoded.payload.size = pb_encode_to_bytes(p->decoded.payload.bytes, sizeof(p->decoded.payload.bytes),
                                                                  &meshtastic_StoreAndForward_msg, &sf);
@@ -306,6 +353,8 @@ meshtastic_MeshPacket *StoreForwardModule::preparePayload(NodeNum dest, uint32_t
 void StoreForwardModule::sendMessage(NodeNum dest, const meshtastic_StoreAndForward &payload)
 {
     meshtastic_MeshPacket *p = allocDataProtobuf(payload);
+    if (!p)
+        return;
 
     p->to = dest;
 
@@ -342,6 +391,8 @@ void StoreForwardModule::sendMessage(NodeNum dest, meshtastic_StoreAndForward_Re
 void StoreForwardModule::sendErrorTextMessage(NodeNum dest, bool want_response)
 {
     meshtastic_MeshPacket *pr = allocDataPacket();
+    if (!pr)
+        return;
     pr->to = dest;
     pr->priority = meshtastic_MeshPacket_Priority_BACKGROUND;
     pr->want_ack = false;
@@ -407,11 +458,11 @@ ProcessMessage StoreForwardModule::handleReceived(const meshtastic_MeshPacket &m
                 if (this->busy || channels.isDefaultChannel(mp.channel)) {
                     sendErrorTextMessage(getFrom(&mp), mp.decoded.want_response);
                 } else {
-                    storeForwardModule->historySend(historyReturnWindow * 60, getFrom(&mp));
+                    storeForwardModule->historySend(historyReturnWindow * 60, getFrom(&mp), replayChannelFor(mp));
                 }
             } else {
                 storeForwardModule->historyAdd(mp);
-                LOG_INFO("S&F stored. Message history contains %u records now", this->packetHistoryTotalCount);
+                LOG_INFO("S&F stored, history has %u records", this->packetHistoryTotalCount);
             }
         } else if (!isFromUs(&mp) && mp.decoded.portnum == meshtastic_PortNum_STORE_FORWARD_APP) {
             auto &p = mp.decoded;
@@ -421,7 +472,7 @@ ProcessMessage StoreForwardModule::handleReceived(const meshtastic_MeshPacket &m
                 if (pb_decode_from_bytes(p.payload.bytes, p.payload.size, &meshtastic_StoreAndForward_msg, &scratch)) {
                     decoded = &scratch;
                 } else {
-                    LOG_ERROR("Error decoding proto module!");
+                    LOG_ERROR("Error decoding proto module");
                     // if we can't decode it, nobody can process it!
                     return ProcessMessage::STOP;
                 }
@@ -474,9 +525,10 @@ bool StoreForwardModule::handleReceivedProtobuf(const meshtastic_MeshPacket &mp,
             } else {
                 if ((p->which_variant == meshtastic_StoreAndForward_history_tag) && (p->variant.history.window > 0)) {
                     // window is in minutes
-                    storeForwardModule->historySend(p->variant.history.window * 60, getFrom(&mp));
+                    storeForwardModule->historySend(p->variant.history.window * 60, getFrom(&mp), replayChannelFor(mp));
                 } else {
-                    storeForwardModule->historySend(historyReturnWindow * 60, getFrom(&mp)); // defaults to 4 hours
+                    storeForwardModule->historySend(historyReturnWindow * 60, getFrom(&mp),
+                                                    replayChannelFor(mp)); // defaults to 4 hours
                 }
             }
         }
@@ -513,7 +565,7 @@ bool StoreForwardModule::handleReceivedProtobuf(const meshtastic_MeshPacket &mp,
             LOG_DEBUG("StoreAndForward_RequestResponse_ROUTER_BUSY");
             // retry in messages_saved * packetTimeMax ms
             retry_delay = millis() + getNumAvailablePackets(this->busyTo, this->last_time) * packetTimeMax *
-                                         (meshtastic_StoreAndForward_RequestResponse_ROUTER_ERROR ? 2 : 1);
+                                         (p->rr == meshtastic_StoreAndForward_RequestResponse_ROUTER_ERROR ? 2 : 1);
         }
         break;
 
@@ -525,6 +577,7 @@ bool StoreForwardModule::handleReceivedProtobuf(const meshtastic_MeshPacket &mp,
             if (p->which_variant == meshtastic_StoreAndForward_heartbeat_tag) {
                 heartbeatInterval = p->variant.heartbeat.period;
             }
+            // unset-sentinel-ok: the heartbeat bool gates it and the only read is elapsed math
             lastHeartbeat = millis();
             LOG_INFO("StoreAndForward Heartbeat received");
         }
@@ -557,8 +610,8 @@ bool StoreForwardModule::handleReceivedProtobuf(const meshtastic_MeshPacket &mp,
             // These fields only have informational purpose on a client. Fill them to consume later.
             if (p->which_variant == meshtastic_StoreAndForward_history_tag) {
                 this->historyReturnWindow = p->variant.history.window / 60000;
-                LOG_INFO("Router Response HISTORY - Sending %d messages from last %d minutes",
-                         p->variant.history.history_messages, this->historyReturnWindow);
+                LOG_INFO("HISTORY response: %d msgs from last %d min", p->variant.history.history_messages,
+                         this->historyReturnWindow);
             }
         }
         break;
@@ -590,7 +643,8 @@ StoreForwardModule::StoreForwardModule()
     if (moduleConfig.store_forward.enabled) {
 
         // Router
-        if ((config.device.role == meshtastic_Config_DeviceConfig_Role_ROUTER || moduleConfig.store_forward.is_server)) {
+        if ((config.device.role == meshtastic_Config_DeviceConfig_Role_ROUTER ||
+             config.device.role == meshtastic_Config_DeviceConfig_Role_ROUTER_LATE || moduleConfig.store_forward.is_server)) {
             LOG_INFO("Init Store & Forward Module in Server mode");
             if (memGet.getPsramSize() > 0) {
                 if (memGet.getFreePsram() >= 1024 * 1024) {

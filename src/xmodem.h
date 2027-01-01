@@ -49,8 +49,11 @@ class XModemAdapter
     XModemAdapter();
 
     void handlePacket(meshtastic_XModem xmodemPacket);
-    meshtastic_XModem getForPhone();
+    const meshtastic_XModem &getForPhone() const;
     void resetForPhone();
+
+    // True while a file transfer is in flight; lets callers avoid racing our `file` handle.
+    bool isBusy() const { return isReceiving || isTransmitting; }
 
   private:
     bool isReceiving = false;
@@ -61,11 +64,11 @@ class XModemAdapter
 
     uint16_t packetno = 0;
 
-#if defined(ARCH_NRF52) || defined(ARCH_STM32WL)
-    File file = File(FSCom);
-#else
+    // True right after a data packet with seq 0 (the 16-bit packet number wrapped) was accepted: its retry, after a
+    // lost ACK, is a duplicate, not a new start
+    bool acceptedWrappedSeq0 = false;
+
     File file;
-#endif
 
     char filename[sizeof(meshtastic_XModem_buffer_t::bytes)] = {0};
 

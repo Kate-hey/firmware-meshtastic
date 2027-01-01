@@ -26,8 +26,6 @@ extern "C" {
 #define LED_RED PIN_LED1
 #define LED_BLUE PIN_LED1
 #define LED_GREEN PIN_LED1
-#define LED_BUILTIN LED_BLUE
-#define LED_CONN LED_BLUE
 #define LED_STATE_ON 0 // State when LED is lit
 
 /*
@@ -79,7 +77,9 @@ No longer populated on PCB
 #define PIN_EINK_SCLK 22
 #define PIN_EINK_MOSI 20
 
-#define PIN_SPI1_MISO -1
+// The core indexes g_ADigitalPinMap with a uint8_t: -1 reads entry 255, past the table, and a stray byte can become
+// SPIM2's MISO pin and seize a used pin. Entry 0 here is 0xff, which nrfx reads as "MISO not used"
+#define PIN_SPI1_MISO (0)
 #define PIN_SPI1_MOSI PIN_EINK_MOSI
 #define PIN_SPI1_SCK PIN_EINK_SCLK
 
@@ -99,8 +99,6 @@ No longer populated on PCB
 #define PIN_SPI_MISO (32 + 9)
 #define PIN_SPI_MOSI (0 + 5)
 #define PIN_SPI_SCK (0 + 4)
-
-// #define PIN_PWR_EN (0 + 6)
 
 // To debug via the segger JLINK console rather than the CDC-ACM serial device
 // #define USE_SEGGER
