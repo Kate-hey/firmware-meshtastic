@@ -811,6 +811,13 @@ NodeDB::NodeDB()
         config.device.rebroadcast_mode = meshtastic_Config_DeviceConfig_RebroadcastMode_LOCAL_ONLY;
     }
 
+#if defined(T_LORA_PAGER) && HAS_TFT
+    // This board requires the MUI color display; recover config left by non-MUI firmware.
+    if (config.display.displaymode != meshtastic_Config_DisplayConfig_DisplayMode_COLOR) {
+        config.display.displaymode = meshtastic_Config_DisplayConfig_DisplayMode_COLOR;
+    }
+#endif
+
 #if !HAS_TFT
     if (config.display.displaymode == meshtastic_Config_DisplayConfig_DisplayMode_COLOR) {
         // On a device without MUI, this display mode makes no sense, and will break logic.
