@@ -155,7 +155,11 @@ class PhoneAPI
     /// Load fromRadioScratch with a MyInfo for this connection and record the number it carried.
     void fillMyInfo();
 
-  public:
+ protected:
+    void setConfigNonce(uint32_t nonce) { config_nonce = nonce; }
+    bool isConfigInProgress() const { return config_nonce != 0 && state != STATE_SEND_PACKETS; }
+
+ public:
     PhoneAPI();
 
     /// Destructor - calls close()

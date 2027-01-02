@@ -37,17 +37,12 @@ int32_t PacketAPI::runOnce()
 {
     bool success = false;
 #ifndef ARCH_PORTDUINO
-    if (config.bluetooth.enabled) {
-        if (!programmingMode) {
-            // in programmingMode we don't send any packets to the client except this one notify
-            programmingMode = true;
-            success = notifyProgrammingMode();
-        }
-    } else
-#endif
-    {
-        success = sendPacket();
+    if (config.bluetooth.enabled && !programmingMode) {
+        programmingMode = true;
+        success = notifyProgrammingMode();
     }
+#endif
+    success |= sendPacket();
     success |= receivePacket();
     return success ? 10 : 50;
 }
@@ -77,8 +72,12 @@ bool PacketAPI::receivePacket(void)
             break;
         }
         case meshtastic_ToRadio_want_config_id_tag: {
-            uint32_t config_nonce = mr->want_config_id;
-            LOG_INFO("Screen wants config, nonce=%u", config_nonce);
+            if (isConfigInProgress()) {
+                LOG_DEBUG("Config already in progress, ignoring duplicate want_config");
+                break;
+            }
+            setConfigNonce(mr->want_config_id);
+            LOG_INFO("Screen wants config, nonce=%u", mr->want_config_id);
             handleStartConfig();
             break;
         }
